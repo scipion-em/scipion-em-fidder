@@ -34,6 +34,17 @@ from tomo.objects import SetOfTiltSeries
 from tomo.protocols import ProtImportTs, ProtImportTsBase
 from tomo.tests import RE4_STA_TUTO, DataSetRe4STATuto, TS_03, TS_54
 from tomo.tests.test_base_centralized_layer import TestBaseCentralizedLayer
+import glob
+import json
+import os
+import shutil
+from unittest import mock
+
+import pyworkflow.protocol.constants as cons
+from pyworkflow.protocol.protocol import FunctionStep
+from tomo.tests.protocol_test_utils import SyntheticInputsTest, countReads, HiddenItems
+from fidder.protocols import protocol_detect_and_erase_fiducials as fidderModule
+from fidder.protocols.protocol_detect_and_erase_fiducials import OUTPUT_TS_FAILED_NAME
 
 with weakImport("imod"):
     from imod.constants import OUTPUT_TILTSERIES_NAME
@@ -192,4 +203,148 @@ class TestFidder(TestBaseCentralizedLayer):
                             excludedViewsDict=self.excludedViewsDict)
 
 
+class TestFidderStreaming(SyntheticInputsTest):
+    """Streaming contracts of the fiducial eraser, without running fidder.
 
+    The generator runs on a real project with real Sets, with the step scheduling and the poll sleep
+    intercepted; what fidder writes (the erased images) is copied by the test from the unstacked ones.
+    """
+    OUTPUT = 'tiltSeries'
+    STEP_NAMES = ('convertInputStep', 'predictAndEraseFiducialMaskStep', 'createOutputStep')
+
+    def _newProtocol(self, tilts, closed=True):
+        prot = self.proj.newProtocol(ProtFidderDetectAndEraseFiducials)
+        prot.inTsSet.copy(self._tsSet('input', tilts, closed=closed))
+        self.proj.saveProtocol(prot)
+        prot.makePathsAndClean()
+        prot.sRate = 1.0
+        return prot
+
+    def _runFidderGenerator(self, prot, onPoll=None):
+        """The tsIds the generator scheduled, and whether it closed the outputs."""
+        scheduled, closed = self._runGenerator(prot, fidderModule, 'createOutputStep', '_closeOutputSet',
+                                               onPoll=onPoll)
+        return [arg if isinstance(arg, str) else arg.getTsId() for arg, *_ in scheduled], closed
+
+    def _allSteps(self, prot):
+        steps = []
+
+        def insert(func, *args, **kwargs):
+            steps.append((func, args))
+            return len(steps)
+
+        with mock.patch.object(prot, '_insertFunctionStep', side_effect=insert), \
+                mock.patch.object(fidderModule.time, 'sleep'):
+            prot.stepsGeneratorStep()
+        return [(func, args) for func, args in steps if func.__name__ in self.STEP_NAMES]
+
+    def _process(self, prot, tsId, fidderWrites=True):
+        """Run the steps of tsId as scheduled; fidder itself is replaced by copying the unstacked images.
+        Returns the steps of tsId."""
+        steps = [(func, args) for func, args in self._allSteps(prot)
+                 if (args[0] if isinstance(args[0], str) else args[0].getTsId()) == tsId]
+        for func, args in steps:
+            if func.__name__ == 'predictAndEraseFiducialMaskStep':
+                if fidderWrites:
+                    for image in glob.glob(os.path.join(prot._getUnstackedImgsDir(tsId), '*.mrc')):
+                        shutil.copy(image, prot._getUnstackedErasedImgsDir(tsId))
+                continue
+            func(*args)
+        prot.itemTsIdReadList = []
+        return steps
+
+    def _published(self, prot, name=None):
+        output = getattr(prot, name or self.OUTPUT, None)
+        return sorted(item.getTsId() for item in output) if output else []
+
+    def testAnEmptyTiltSeriesDoesNotKeepTheRunPolling(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 0})
+
+        scheduled, closed = self._runFidderGenerator(prot)
+
+        self.assertEqual(scheduled, ['TS_01'])
+        self.assertTrue(closed, "The input is closed and nothing else can be processed: the outputs must be closed.")
+
+    def testContinueProcessesAgainWhatFailedButNotWhatWasPublished(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3, 'TS_03': 3})
+        self._process(prot, 'TS_01')
+        prot.failedItems = ['TS_02']
+        self._process(prot, 'TS_02')
+        self.assertEqual((self._published(prot), self._published(prot, OUTPUT_TS_FAILED_NAME)), (['TS_01'], ['TS_02']))
+
+        # What Continue rebuilds: the same run with every in-memory state lost
+        prot.itemTsIdReadList, prot.failedItems = [], []
+        prot.__dict__.pop('_failedOutputsDropped', None)  # a new execution
+        scheduled, closed = self._runFidderGenerator(prot)
+
+        self.assertEqual(sorted(scheduled), ['TS_02', 'TS_03'],
+                         "A published tilt series is not processed again; a failed one is.")
+        self.assertIsNone(getattr(prot, OUTPUT_TS_FAILED_NAME, None),
+                          "The failed output of the earlier run is dropped: it is made again with what fails now.")
+        self.assertTrue(closed)
+
+    def testARepeatedOutputStepPublishesOnce(self):
+        prot = self._newProtocol({'TS_01': 3})
+        steps = self._process(prot, 'TS_01')
+        stackFn = prot._getTsNewFileName('TS_01')
+        written = os.stat(stackFn).st_mtime_ns
+
+        func, args = [(f, a) for f, a in steps if f.__name__ == 'createOutputStep'][0]
+        func(*args)  # Run again (it was not marked as finished before a crash)
+
+        self.assertEqual(self._published(prot), ['TS_01'])
+        self.assertEqual(os.stat(stackFn).st_mtime_ns, written, "The stack of a published tilt series was rewritten.")
+
+    def testATiltSeriesWhoseResultsAreMissingFailsAlone(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        # fidder left nothing for TS_01: its output step must not take the whole run down
+        self._process(prot, 'TS_01', fidderWrites=False)
+        self._process(prot, 'TS_02')
+
+        self.assertEqual((self._published(prot), self._published(prot, OUTPUT_TS_FAILED_NAME)), (['TS_02'], ['TS_01']))
+
+    def testTheStepsRunFromTheirPersistedArguments(self):
+        prot = self._newProtocol({'TS_01': 3})
+
+        firstArgs = {func.__name__: json.loads(FunctionStep(func, func.__name__, *args).argsStr.get())[0]
+                     for func, args in self._allSteps(prot)}
+
+        self.assertEqual(firstArgs, {name: 'TS_01' for name in self.STEP_NAMES})
+
+    def testAFailedRunStopsTheGeneratorWithoutClosingTheOutputs(self):
+        prot = self._newProtocol({'TS_01': 3})
+        prot.setStatus(cons.STATUS_FAILED)
+
+        scheduled, closed = self._runFidderGenerator(prot)
+
+        self.assertEqual(scheduled, [], "The executor is already joining the generator: it must not schedule more work.")
+        self.assertFalse(closed)
+
+    def testPollingOnlyReadsTheTiltSeriesItHasNotSeen(self):
+        prot = self._newProtocol({'TS_01': 3}, closed=False)
+        patch, read = countReads(prot._getInTsSet())
+
+        def produce(polls):
+            if polls == 4:  # TS_02 arrives after a few idle polls and the producer closes
+                self._appendTs('input', {'TS_02': 3})
+
+        with patch:
+            scheduled, closed = self._runFidderGenerator(prot, onPoll=produce)
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'])
+        self.assertEqual(sorted(read), [1, 2], "Every poll re-read the whole input instead of only the tilt series not seen yet.")
+
+    def testAClosedInputIsWaitedForUntilAllItsItemsAreVisible(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+        with HiddenItems(prot._getInTsSet(), [2]) as hidden:
+            scheduled, closed = self._runFidderGenerator(prot, onPoll=lambda polls: polls == 2 and hidden.show())
+
+        self.assertEqual(sorted(scheduled), ['TS_01', 'TS_02'], "The output was closed before TS_02 was visible.")
+        self.assertTrue(closed)
+
+    def testAClosedInputThatNeverShowsAllItsItemsFails(self):
+        prot = self._newProtocol({'TS_01': 3, 'TS_02': 3})
+
+        with HiddenItems(prot._getInTsSet(), [2]):
+            with self.assertRaisesRegex(RuntimeError, 'not coming', msg="TS_02 was silently left out."):
+                self._runFidderGenerator(prot)

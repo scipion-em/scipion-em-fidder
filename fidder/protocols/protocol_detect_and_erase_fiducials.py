@@ -31,7 +31,7 @@ import shutil
 import time
 from enum import Enum
 from os.path import join, basename
-from typing import Union, List, Counter
+from typing import Union, List
 import mrcfile
 import numpy as np
 from typing_extensions import Tuple
@@ -45,6 +45,7 @@ from pyworkflow.protocol import PointerParam, FloatParam, GT, LE, GPU_LIST, Stri
 from pyworkflow.utils import Message, makePath, cyanStr, redStr
 from pyworkflow.utils.retry_streaming import retry_on_sqlite_lock
 from tomo.objects import SetOfTiltSeries, TiltSeries, TiltImage
+from tomo.protocols.protocol_streaming_base import TomoStreamingBase, TsInputCursor
 
 logger = logging.getLogger(__name__)
 # Form variables
@@ -66,7 +67,7 @@ class fidderOutputs(Enum):
     tiltSeries = SetOfTiltSeries
 
 
-class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase):
+class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase, TomoStreamingBase):
     """Fidder is a Python package for detecting and erasing gold fiducials in cryo-EM images.
     The fiducials are detected using a pre-trained residual 2D U-Net at 8 Å/px. Segmented regions are replaced
     with white noise matching the local mean and global standard deviation of the image."""
@@ -120,37 +121,44 @@ class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase):
         self.sRate = self._getInTsSet().getSamplingRate()
         self.readingOutput()
 
+        cursor = TsInputCursor()
         while True:
-            with self._lock:
-                inTsIds = set(inTsSet.getTSIds())
-
-            # In the if statement below, Counter is used because in the tsId comparison the order doesn’t matter
-            # but duplicates do. With a direct comparison, the closing step may not be inserted because of the order:
-            # ['ts_a', 'ts_b'] != ['ts_b', 'ts_a'], but they are the same with Counter.
-            if not inTsSet.isStreamOpen() and Counter(self.itemTsIdReadList) == Counter(inTsIds):
-                logger.info(cyanStr('Input set closed.\n'))
-                self._insertFunctionStep(self._closeOutputSet,
-                                         prerequisites=closeSetStepDeps,
-                                         needsGPU=False)
+            if self._streamingMustStop():
+                logger.info(redStr('The run is over, no more tilt series will be processed.'))
                 break
+            # Read before discovering: once the producer is closed, this poll sees everything it holds
+            inputClosed = not inTsSet.isStreamOpen()
+            with self._lock:
+                self._refreshEmptyPendingTs(inTsSet, cursor)
+                # Closed and complete: everything the producer declares has been seen
+                inputComplete = self._discoverTs(inTsSet, cursor, set(self.itemTsIdReadList), inputClosed)
 
-            nonProcessedTsIds = inTsIds - set(self.itemTsIdReadList)
-            tsToProcessDict = {tsId: ts.clone() for ts in inTsSet.iterItems()
-                               if (tsId := ts.getTsId()) in nonProcessedTsIds  # Only not processed tsIds
-                               and ts.getSize() > 0}  # Avoid processing empty TS
-            for tsId, ts in tsToProcessDict.items():
-                cInputId = self._insertFunctionStep(self.convertInputStep, ts,
+            # Pending until it has tilt images
+            for tsId in sorted(tsId for tsId, (_, size) in cursor.pending.items() if size > 0):
+                del cursor.pending[tsId]
+                # Only persistable arguments: Continue rebuilds the steps from them
+                cInputId = self._insertFunctionStep(self.convertInputStep, tsId,
                                                     prerequisites=[],
                                                     needsGPU=False)
                 predFidId = self._insertFunctionStep(self.predictAndEraseFiducialMaskStep, tsId,
                                                      prerequisites=cInputId,
                                                      needsGPU=True)
-                cOutId = self._insertFunctionStep(self.createOutputStep, ts,
+                cOutId = self._insertFunctionStep(self.createOutputStep, tsId,
                                                   prerequisites=predFidId,
                                                   needsGPU=False)
                 closeSetStepDeps.append(cOutId)
                 logger.info(cyanStr(f"Steps created for tsId = {tsId}"))
                 self.itemTsIdReadList.append(tsId)
+
+            if inputComplete:
+                # What is left has no tilt images to process
+                if cursor.pending:
+                    logger.info(cyanStr(f'Tilt series without tilt images: {sorted(cursor.pending)}'))
+                logger.info(cyanStr('Input set closed.\n'))
+                self._insertFunctionStep(self._closeOutputSet,
+                                         prerequisites=closeSetStepDeps,
+                                         needsGPU=False)
+                break
 
             time.sleep(10)
             if inTsSet.isStreamOpen():
@@ -158,8 +166,8 @@ class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase):
                     inTsSet.loadAllProperties()  # refresh status for the streaming
 
     # -------------------------- STEPS functions ------------------------------
-    def convertInputStep(self, ts: TiltSeries):
-        tsId = ts.getTsId()
+    def convertInputStep(self, tsId: str):
+        ts = self._getInputTs(tsId)
         logger.info(cyanStr(f'===> tsId = {tsId}: Unstacking...'))
         # Create the necessary directories in tmp
         self._createTmpDirs(tsId, doEvenOdd=self.doEvenOdd.get())
@@ -182,18 +190,27 @@ class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase):
             self.failedItems.append(tsId)
             logger.error(redStr(f'Fidder execution failed for tsId {tsId} -> {e}'))
 
-    def createOutputStep(self, inTs: TiltSeries):
-        tsId = inTs.getTsId()
+    def createOutputStep(self, tsId: str):
+        inTs = self._getInputTs(tsId)
         logger.info(cyanStr(f'===> tsId = {tsId}: Creating the resulting tilt-series...'))
+        if tsId in self._getPublishedTsIds():
+            # Published by a previous execution of this step, e.g. before a Continue: nothing is mounted again
+            logger.info(cyanStr(f'tsId = {tsId} -> already in the outputs, skipping.'))
+            return
+        if tsId not in self.failedItems:
+            try:
+                if self.saveMaskStack.get():
+                    # Mount the segmented stack
+                    self._mountSegmentedStack(tsId)
+                tsFName, tsFnameEven, tsFnameOdd = self._mountTiltSeries(tsId, doEvenOdd=self.doEvenOdd.get())
+                self._registerOutput(inTs, tsFName, tsFnameEven, tsFnameOdd)
+            except Exception as e:
+                # One tilt series failing must not take the whole run down
+                logger.error(redStr(f'tsId = {tsId} -> Unable to register the output with exception {e}.'))
+                self.failedItems.append(tsId)
         if tsId in self.failedItems:
             self.createOutputFailedSet(inTs)
             return
-
-        if self.saveMaskStack.get():
-            # Mount the segmented stack
-            self._mountSegmentedStack(tsId)
-        tsFName, tsFnameEven, tsFnameOdd = self._mountTiltSeries(tsId, doEvenOdd=self.doEvenOdd.get())
-        self._registerOutput(inTs, tsFName, tsFnameEven, tsFnameOdd)
 
         # Clean the current ts folder/s in /tmp
         tsIdTmpDir = self._getTmpPath(tsId)
@@ -208,18 +225,21 @@ class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase):
                         tsFnameEven: str,
                         tsFnameOdd: str):
         with self._lock:
-            # Mount the resulting tilt-series
-            outTsSet = self._getOutputTsSet()
-            newTs = TiltSeries()
-            newTs.copyInfo(inTs)
-            outTsSet.append(newTs)
-
+            # Every tilt image is built before anything is published
+            newTis = []
             for inTi in inTs.iterItems(orderBy=TiltImage.INDEX_FIELD):
                 newTi = TiltImage()
                 newTi.copyInfo(inTi)
                 newTi.setFileName(tsFName)
                 if self.doEvenOdd.get():
                     newTi.setOddEven([tsFnameOdd, tsFnameEven])
+                newTis.append(newTi)
+            # Mount the resulting tilt-series
+            outTsSet = self._getOutputTsSet()
+            newTs = TiltSeries()
+            newTs.copyInfo(inTs)
+            outTsSet.append(newTs)
+            for newTi in newTis:
                 newTs.append(newTi)
 
             newTs.write()
@@ -230,17 +250,37 @@ class ProtFidderDetectAndEraseFiducials(EMProtocol, ProtStreamingBase):
                 output = getattr(self, outputName.name, None)
                 if output:
                     output.close()
-                    time.sleep(10)
 
     # --------------------------- UTILS functions -----------------------------
     def readingOutput(self) -> None:
-        outTsSet = getattr(self, self._possibleOutputs.tiltSeries.name, None)
-        if outTsSet:
-            for item in outTsSet:
-                self.itemTsIdReadList.append(item.getTsId())
+        """ What is already in the outputs is done: Continue does not process it again.
+
+        What failed before is not done: Continue processes it again. The failed output is dropped here and
+        made again with whatever fails this time, so it never lists a tilt series processed well since. """
+        failedTs = getattr(self, OUTPUT_TS_FAILED_NAME, None)
+        # Once per execution: what fails in this one stays listed
+        if failedTs is not None and not getattr(self, '_failedOutputsDropped', False):
+            self.info(cyanStr(f'{OUTPUT_TS_FAILED_NAME}: processing again what failed before'))
+            self.deleteOutput(failedTs)
+        self._failedOutputsDropped = True
+        self.itemTsIdReadList.extend(sorted(self._getPublishedTsIds()))
+        if self.itemTsIdReadList:
             self.info(cyanStr(f'TsIds processed: {self.itemTsIdReadList}'))
         else:
             self.info(cyanStr('No tilt-series have been processed yet'))
+
+    def _getPublishedTsIds(self) -> set:
+        tsIds = set()
+        for outputName in (self._possibleOutputs.tiltSeries.name, OUTPUT_TS_FAILED_NAME):
+            output = getattr(self, outputName, None)
+            if output:
+                tsIds.update(output.getTSIds())
+        return tsIds
+
+    def _getInputTs(self, tsId: str) -> TiltSeries:
+        """ The input tilt series of tsId: steps receive tsIds, which Continue can store and give back. """
+        with self._lock:
+            return self._getInTsSet().getTiltSeriesFromTsId(tsId).clone()
 
     def _getInTsSet(self, returnPointer: bool = False) -> Union[SetOfTiltSeries, Pointer]:
         inTsPointer = getattr(self, IN_TS_SET)
